@@ -1,0 +1,349 @@
+---
+title: "Bounding state-specific treatment effects with itebounds"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{Bounding state-specific treatment effects with itebounds}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(collapse = TRUE, comment = "#>", fig.width = 6,
+                      fig.height = 5)
+library(itebounds)
+```
+
+## The problem
+
+Heterogeneity analyses of state policies usually estimate averages or
+conditional averages of effects. This package targets a different quantity, the
+**state-specific effect** $\psi_i = Y_i(1) - Y_i(0)$, which cannot be point
+identified: for each state one of the two potential outcomes is never
+observed. `itebounds` implements the partial-identification approach of the
+accompanying paper:
+
+1. For every state, predict the missing counterfactual outcome with a
+   unit-level difference-in-differences ("working") model. The estimate is
+   $\hat\psi_i$.
+2. Use the *same* working model to predict the state's outcomes in the
+   pre-treatment periods. The prediction errors $\tilde\epsilon_{i}$ measure
+   how badly the model's assumptions (parallel trends) fail.
+3. Report the bounds $[\hat\psi_i - Z\,f(\tilde\epsilon_i),\;
+   \hat\psi_i + Z\,f(\tilde\epsilon_i)]$, where $f$ is a summary function of the
+   errors (for example, the largest absolute error; it need not be a norm) and
+   $Z$ is a sensitivity parameter chosen by the analyst (the "tipping point" is the $Z$ at which the
+   bound reaches zero).
+
+The bound is valid whenever $Z f(\tilde\epsilon_i)$ is at least the absolute
+error of the counterfactual prediction (the paper's *pre-period calibration*
+assumption). Because the bound is evaluated at several values of $Z$, no
+claim is made that any single $Z$ is correct.
+
+## Data
+
+`simulate_did_panel()` draws a panel from the data-generating process of the
+paper's appendix and keeps the true effects (`psi_i`) so that results can be
+checked.
+
+```{r data}
+set.seed(2024)
+panel <- simulate_did_panel(n_units = 30, n_pre = 6, psi = 1, psi_sd = 0.5,
+                            eps_sd = 0.4)
+head(panel)
+```
+
+A panel needs a unit identifier, a numeric period, an outcome and a treatment
+column (0 = untreated). Treatment may be a unit-level indicator that is constant
+within unit, in which case `pre_period_end` must be given, or it may switch on
+over time, in which case the final pre-treatment period is detected
+automatically.
+
+## Basic use
+
+```{r basic}
+res <- did_bounds(panel, unit = "unit", time = "time", outcome = "y",
+                  treatment = "treatment",
+                  z_treated = c(1, 1.5, 2), z_control = c(1, 1.5, 2))
+res[res$unit %in% 1:4 & res$z_set == 3,
+    c("unit", "group", "estimate", "z", "lower", "upper", "sign",
+      "tipping_point")]
+summary(res)
+```
+
+The columns `lower` and `upper` are the bounds, `sign` classifies them as
+strictly positive, strictly negative, or inconclusive, and `tipping_point` is
+the smallest `z` at which the bounds contain zero (the larger, the more robust
+the sign).
+
+### Different sensitivity parameters for treated and untreated units
+
+The pre-treatment errors are informative about the error of predicting the
+*untreated* outcome, which is the counterfactual for treated units. For
+untreated units the counterfactual is the *treated* outcome, so the paper
+recommends a larger sensitivity parameter. Supply `z_control >= z_treated`; the
+two vectors are paired element-wise.
+
+```{r z}
+res2 <- did_bounds(panel, "unit", "time", "y", "treatment",
+                   z_treated = 1, z_control = 2)
+table(res2$group, res2$sign)
+```
+
+### Checking the bounds against the truth
+
+Because the simulation keeps the true effects, we can compute how often the
+bounds cover them.
+
+```{r coverage}
+truth <- unique(panel[, c("unit", "psi_i")])
+m <- merge(res[res$z_set == 3, ], truth, by = "unit")
+tapply(m$lower <= m$psi_i & m$psi_i <= m$upper, m$group, mean)
+```
+
+Coverage is not guaranteed at any particular `z`: the bounds are a sensitivity
+analysis, not a confidence interval.
+
+## Looking at the errors
+
+`pre_period_errors()` returns the errors that calibrate the bounds.
+
+```{r errors}
+e <- pre_period_errors(panel, "unit", "time", "y", "treatment")
+head(e)
+```
+
+## Choosing how the errors are used
+
+`norm` selects how the working model's pre-treatment errors are turned into
+bounds. Two families are available.
+
+**Level of the error.** `"max"` (largest absolute error), `"mean_abs"`,
+`"rms"` and `"l2"` bound the post-treatment error by `z` times a summary
+function $f$ of the pre-treatment errors. Any other nonnegative, positively
+homogeneous summary ($f(cx) = |c| f(x)$; it need not be a norm) can be supplied
+with `summary_fun`, e.g., `summary_fun = function(u) median(abs(u))`; `norm` is
+then ignored.
+
+For a post-treatment period $k$ steps after the last pre-treatment period,
+`error_step = "horizon"` (default) summarizes the pre-treatment errors of the
+$k$-period-change version of the working model, so the calibration matches the
+post-treatment prediction task; `error_step = "one"` summarizes adjacent-period
+errors at every horizon. The two coincide at $k = 1$, and in neither case is the
+summary multiplied by $k$. (The trend rules below accumulate one-step
+restrictions over $k$ steps by construction.)
+
+```{r norms}
+sapply(c("max", "mean_abs", "rms", "l2"), function(nm) {
+  r <- did_bounds(panel, "unit", "time", "y", "treatment", norm = nm,
+                  z_treated = 2, z_control = 2)
+  mean(r$upper - r$lower)
+})
+```
+
+**Evolution of the error (Rambachan-Roth type).** These restrict how the error
+series *changes* after the final pre-treatment period and extrapolate from the
+last pre-treatment error, in the spirit of the relative-magnitudes and
+smoothness restrictions of Rambachan and Roth (2023):
+
+| `norm` | restriction on the post-treatment errors |
+|---|---|
+| `"max_diff"` | each change in the error is at most `z` times the largest pre-treatment change |
+| `"max_diff2"` | each *second* difference ("trend in the trend") is at most `z` times the largest pre-treatment second difference |
+| `"sd"` | each second difference is at most `z` (an absolute smoothness bound; `z = 0` extrapolates the last pre-treatment trend linearly) |
+| `"max_step"` | (first differences) each one-step error is at most `z` times the largest pre-treatment one-step error, accumulated step by step |
+
+With `estimator = "twfe"` the error series consists of the event-study
+coefficients relative to the final pre-treatment period (with the reference
+period's zero appended), so `norm = "max_diff"` is exactly the
+relative-magnitudes restriction of Rambachan and Roth on the event-study biases
+(use `include_reference = TRUE` to include the change into the reference
+period, as they do). With `estimator = "fd"` the series consists of the one-step
+errors and the same rules apply to them; for `"max_diff"` this is the paper's
+rule "final pre-treatment error plus or minus `z` times the maximum difference
+in the errors". Every rule is accumulated over the horizon, so bounds widen with
+the number of periods after treatment.
+
+```{r rr}
+sapply(c("max_diff", "max_diff2", "sd", "max_step"), function(nm) {
+  z <- if (nm == "sd") 0.1 else 2
+  r <- did_bounds(panel, "unit", "time", "y", "treatment", norm = nm,
+                  z_treated = z, z_control = z)
+  mean(r$upper - r$lower)
+})
+```
+
+`estimator = "twfe"` reproduces the event-study coefficients of a two-way fixed
+effects regression with the final pre-treatment period as reference, the
+"TWFE" variant used for robustness in the paper.
+
+## Without pre-treatment data
+
+With a single pre-treatment period there are no errors to calibrate with, so
+the half-width must be supplied.
+
+```{r tau}
+short <- panel[panel$time >= 5, ]
+did_bounds(short, "unit", "time", "y", "treatment", tau = 0.75)[1:3, ]
+```
+
+The tipping point is then the smallest `tau` at which the bounds contain zero,
+which is $|\hat\psi_i|$.
+
+## Covariates
+
+If trends depend on covariates, adjust the comparison with `covariates`. With
+`covariate_method = "linear"` the comparison units' changes are regressed on the
+covariates and predicted at the focal unit's covariates; with `"stratified"`
+only comparison units with the same covariate values are used.
+
+```{r covariates}
+set.seed(1)
+n <- 80; n_t <- 6
+x <- rnorm(n); a <- rbinom(n, 1, plogis(x))
+cov_panel <- do.call(rbind, lapply(seq_len(n), function(i) {
+  y <- cumsum(c(0, rep(0.8 * x[i], n_t - 1))) + rnorm(n_t, sd = 0.05)
+  data.frame(unit = i, time = seq_len(n_t),
+             y = y + a[i] * (seq_len(n_t) == n_t),
+             treatment = a[i] * (seq_len(n_t) == n_t), x = x[i])
+}))
+unadj <- did_bounds(cov_panel, "unit", "time", "y", "treatment")
+adj <- did_bounds(cov_panel, "unit", "time", "y", "treatment",
+                  covariates = "x")
+c(unadjusted = median(unadj$error_scale), adjusted = median(adj$error_scale))
+```
+
+## Coarsened (multi-version) treatments
+
+When treatment has several versions, an untreated unit's counterfactual is a
+mixture over the versions it might have adopted. `versions = "pooled"` (the
+default) compares it with all treated units. If the version is known,
+`versions = "assumed"` restricts the comparison to units with that version;
+`versions = "union"` computes bounds for every observed version and returns the
+union.
+
+```{r versions}
+set.seed(3)
+vp <- simulate_did_panel(n_units = 36, n_pre = 5, n_versions = 3)
+controls <- unique(vp$unit[vp$ever_treated == 0])
+guess <- setNames(rep(2, length(controls)), controls)   # assume version 2
+pooled <- did_bounds(vp, "unit", "time", "y", "treatment", z_treated = 1)
+assumed <- did_bounds(vp, "unit", "time", "y", "treatment", z_treated = 1,
+                      versions = "assumed", assumed_version = guess)
+union <- did_bounds(vp, "unit", "time", "y", "treatment", z_treated = 1,
+                    versions = "union")
+ctl <- pooled$unit[pooled$group == "control"][1:3]
+rbind(pooled = pooled[pooled$unit %in% ctl, "upper"] -
+        pooled[pooled$unit %in% ctl, "lower"],
+      assumed = assumed[assumed$unit %in% ctl, "upper"] -
+        assumed[assumed$unit %in% ctl, "lower"],
+      union = union[union$unit %in% ctl, "upper"] -
+        union[union$unit %in% ctl, "lower"])
+```
+
+## Several post-treatment periods and staggered adoption
+
+If `treatment` varies over time, each unit's history after `pre_period_end`
+determines its comparison group (units with the counterfactual history). Bounds
+are returned for every post-treatment period requested. For horizons longer than
+one period the pre-treatment errors are computed for changes of the same length.
+
+```{r staggered}
+set.seed(4)
+sp <- simulate_did_panel(n_units = 40, n_pre = 6, n_post = 3,
+                         staggered = TRUE, p_treated = 0.6)
+st <- suppressWarnings(
+  did_bounds(sp, "unit", "time", "y", "treatment", z_treated = 2))
+tapply(st$upper - st$lower, st$time, median, na.rm = TRUE)
+```
+
+By default, treated units are compared with not-yet-treated units
+(`treated_target = "never"`) and untreated units with always-treated units
+(`control_target = "always"`). Other contrasts are available through
+`treated_target = "last_period_off"` and `control_target = "switch_on"`, and
+`carryover = l` restricts attention to the last `l + 1` treatment periods
+(`carryover = 0` is "no carryover effects"), which enlarges the comparison
+groups.
+
+## Modelling the evolution of the errors: CITS and AR options
+
+With long pre-treatment series, the worst-case summaries can be replaced by
+models of the time-series structure, as suggested in the paper's Discussion.
+
+**Comparative interrupted time series.** `estimator = "cits"` replaces the
+parallel-trends working model by a linear trend in the gap between a unit and
+its comparison units, extrapolated into the post-treatment period (the
+first-difference estimator is the special case of a constant gap). The errors
+used for calibration are out-of-sample extrapolation errors: the error in
+period $s$ comes from a trend fitted to periods up to $s-k$ only, extrapolated
+$k$ steps. By default these fits use fewer periods ($3, 4, \dots$) than the
+final fit, which uses all pre-treatment periods, so calibration tends to be
+conservative. `cits_window = w` caps the training size in both, so that
+pseudo-forecasts for $s \ge w + k$ use exactly as many periods as the final
+fit; it does not change the number of calibration errors, $T_0 - k - 2$, and a
+smaller `w` makes the trend more local but noisier. Below, treated
+units drift away from controls linearly, which first differences cannot
+remove but CITS can.
+
+```{r cits}
+set.seed(5)
+n <- 40; n_t <- 8
+a <- rep(c(1, 0), each = n / 2)
+drift <- do.call(rbind, lapply(seq_len(n), function(i) {
+  t <- seq_len(n_t)
+  data.frame(unit = i, time = t,
+             y = 0.5 * a[i] * t + rnorm(n_t, sd = 0.05) + a[i] * (t == n_t),
+             treatment = a[i] * (t == n_t))
+}))
+fd <- did_bounds(drift, "unit", "time", "y", "treatment", z_treated = 1)
+ct <- did_bounds(drift, "unit", "time", "y", "treatment", estimator = "cits",
+                 z_treated = 1)
+# true effect is 1 for every treated unit
+c(first_differences = median(fd$estimate[fd$group == "treated"]),
+  cits = median(ct$estimate[ct$group == "treated"]))
+```
+
+**Autoregressive calibration (experimental).** `norm = "ar"` fits an AR(`ar_order`) model to
+each unit's one-step pre-treatment errors and forecasts the cumulative error of
+the post-treatment estimate. The bounds are centered at the forecast mean and
+`z` multiplies its forecast standard deviation. This helps when violations of
+parallel trends are persistent. This option is experimental: `z` multiplies a
+forecast standard deviation (not on the same scale as for the other rules), and
+the forecast ignores uncertainty in the estimated AR coefficients, which can be
+large with few pre-treatment periods.
+
+```{r ar}
+set.seed(7)
+n <- 60; n_t <- 12
+a <- rbinom(n, 1, 0.5)
+persist <- do.call(rbind, lapply(seq_len(n), function(i) {
+  d <- numeric(n_t); d[1] <- rnorm(1, sd = 0.3)
+  for (t in 2:n_t) d[t] <- 0.9 * d[t - 1] + rnorm(1, sd = 0.05)
+  data.frame(unit = i, time = seq_len(n_t),
+             y = cumsum(d) + a[i] * (seq_len(n_t) == n_t),
+             treatment = a[i] * (seq_len(n_t) == n_t))
+}))
+ar <- did_bounds(persist, "unit", "time", "y", "treatment", norm = "ar",
+                 z_treated = 1, z_control = 1)
+tr <- ar[ar$group == "treated", ]
+# mean absolute distance from the true effect (1), before and after centering
+c(working_estimate = mean(abs(tr$estimate - 1)),
+  ar_centered = mean(abs(tr$estimate - tr$shift - 1)))
+```
+
+Both options rely on the chosen time-series model being a reasonable
+description of how the violations evolve. They require more pre-treatment
+periods than the worst-case summaries (`3 + k` for CITS at horizon `k`, and
+`ar_order + 3` for AR).
+
+## Plotting
+
+```{r plot, eval = requireNamespace("ggplot2", quietly = TRUE)}
+plot(res, z_set = 3)
+```
+
+## Reproducing the paper's application
+
+The `inst/reconcile-application.R` script in the package reproduces, to machine
+precision, the bounds computed by the application code of the paper for the
+four specifications reported in its robustness table (first differences and
+TWFE, each with the `"max"` and `"max_diff"` calibrations).

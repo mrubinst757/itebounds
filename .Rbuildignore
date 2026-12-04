@@ -1,0 +1,8 @@
+^.*\.Rproj$
+^\.Rproj\.user$
+^README\.md$
+^IMPLEMENTATION_SUMMARY\.md$
+^METHOD_GUIDE\.md$
+^PACKAGE_INFO\.md$
+^QUICK_START\.md$
+^TESTING_CHECKLIST\.md$

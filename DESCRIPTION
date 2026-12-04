@@ -1,0 +1,35 @@
+Package: itebounds
+Type: Package
+Title: Bounds on State-Specific Treatment Effects from Difference-in-Differences
+Version: 0.2.0
+Authors@R: person("Max", "Rubinstein", email = "mrubinstein@rand.org",
+    role = c("aut", "cre"))
+Description: Implements the partial-identification approach to state-specific
+    (unit-level) treatment effects of Rubinstein et al., "State policy
+    heterogeneity analyses: considerations and proposals". A unit-level
+    difference-in-differences estimate of each unit's missing counterfactual is
+    combined with pre-treatment prediction errors of the same working model to
+    calibrate bounds on the state-specific effect. Supports sensitivity
+    parameters that differ between treated and untreated units, a
+    relative-magnitudes rule for the error, tipping points, covariate adjustment,
+    coarsened (multi-version) treatments, multiple post-treatment periods and
+    staggered adoption.
+License: GPL-3
+Encoding: UTF-8
+Roxygen: list(markdown = TRUE)
+RoxygenNote: 7.2.3
+Depends:
+    R (>= 3.5.0)
+Imports:
+    rlang,
+    stats,
+    utils
+Suggests:
+    ggplot2,
+    HonestDiD,
+    fixest,
+    knitr,
+    rmarkdown,
+    testthat (>= 3.0.0)
+VignetteBuilder: knitr
+Config/testthat/edition: 3
